@@ -3,7 +3,8 @@ export function resolveSettings(saved, site = globalThis.location) {
   const settings = {
     mode: "live",
     baseUrl: preview ? `${site.protocol}//${site.hostname}:8000` : site?.origin ?? "http://127.0.0.1:8000",
-    studentId: "stu_1",
+    // 身份只能来自真实登录，不提供演示假 studentId。
+    studentId: "",
   };
   if (settings.mode !== "live" || saved?.mode !== "live") return settings;
 
@@ -16,13 +17,6 @@ export function resolveSettings(saved, site = globalThis.location) {
 }
 
 export const defaultSettings = resolveSettings();
-
-export const courses = {
-  c_python: "Python 基础",
-  c_java: "Java 后端",
-  c_frontend: "Web 前端",
-  c_db: "数据库基础",
-};
 
 // Phones previewing the app over a local HTTP address may lack randomUUID.
 export function newId() {
@@ -37,10 +31,11 @@ export function newId() {
 const sessionStorageFallback = new Map();
 
 export function readLocal(key, fallback) {
+  if (sessionStorageFallback.has(key)) return sessionStorageFallback.get(key) ?? fallback;
   try {
-    return sessionStorageFallback.get(key) ?? JSON.parse(localStorage.getItem(`mabangzhi:${key}`)) ?? fallback;
+    return JSON.parse(localStorage.getItem(`mabangzhi:${key}`)) ?? fallback;
   } catch {
-    return sessionStorageFallback.get(key) ?? fallback;
+    return fallback;
   }
 }
 
@@ -48,7 +43,18 @@ export function writeLocal(key, value) {
   try {
     localStorage.setItem(`mabangzhi:${key}`, JSON.stringify(value));
     sessionStorageFallback.delete(key);
+    return true;
   } catch {
     sessionStorageFallback.set(key, value);
+    return false;
+  }
+}
+
+export function removeLocal(key) {
+  try {
+    localStorage.removeItem(`mabangzhi:${key}`);
+    sessionStorageFallback.delete(key);
+  } catch {
+    sessionStorageFallback.set(key, null);
   }
 }

@@ -237,7 +237,7 @@ def ensure_env(force: bool = False) -> str:
         print(f"缺少默认配置：{DEFAULT_ENV}")
         return "missing"
     shutil.copyfile(DEFAULT_ENV, target)
-    print("已生成 .env（来自 config/default.env；请自行配置 LLM key）")
+    print("已生成 .env（来自 config/default.env；里面有可用的 LLM key，别提交）")
     return "created"
 
 

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 from typing import Any
 
 from contexts.self_practice.domain.aggregation import summarize_grades
@@ -18,7 +19,6 @@ from contexts.self_practice.domain.answers import (
 )
 from contexts.self_practice.domain.course import (
     CourseCatalogPort,
-    PurchasedCourse,
     PurchasedVideo,
 )
 from contexts.self_practice.domain.grades import (
@@ -40,6 +40,7 @@ from contexts.self_practice.domain.repository import (
     CourseView,
     DuplicatePracticeSubmission,
     PracticeRepositoryPort,
+    PracticeSessionState,
     SessionDraft,
     SessionTotals,
     VideoView,
@@ -101,39 +102,22 @@ class PracticeService:
     def list_courses(self, student_id: str | None = None) -> dict[str, Any]:
         """已购课程列表（FR-010 / FR-036 第一步：学生选择已购课程）。
 
-        授权来源只有两类：
-        - 真实已购目录（``purchase_authoritative = True``，外部 getUsersCourseList）；
-        - 本地 ``student_course`` 同步表（按 studentId）。
-        公共课程目录不是已购，不能出现在这里。
+        授权来源只认本地 ``student_course``（按登录学生的码帮主 user id）。
+        外部已购目录是后端单账号数据，只用于补标题/内容，不作为准入依据；
+        没有本地记录即视为未购。
         """
-        student_id = (student_id or "").strip() or None
-        if student_id:
-            logger.debug("list purchased courses", studentId=student_id)
-        if not self._purchase_authoritative() and not student_id:
+        student_id = (student_id or "").strip()
+        if not student_id:
             raise BadRequestError("缺少 studentId")
+        logger.debug("list purchased courses", studentId=student_id)
 
-        if self._purchase_authoritative():
-            try:
-                courses = list(self._course_port.list_purchased_courses())
-            except ExternalServiceError:
-                local = self._local_purchased_courses(student_id)
-                if local:
-                    logger.warning(
-                        "purchased course api unavailable, fallback to local student_course"
-                    )
-                    return {"courses": [_course_view_to_api(course) for course in local]}
-                raise
-            items: list[dict[str, Any]] = []
-            for course in courses:
-                item = _course_to_api(course)
-                # 外部接口只返回视频行时课程标题为空，回落到本地同步缓存补标题。
-                if not item["title"]:
-                    item["title"] = self._repo.get_course_title(course.course_id) or ""
-                items.append(item)
-            return {"courses": items}
-
-        local = self._local_purchased_courses(student_id)
-        return {"courses": [_course_view_to_api(course) for course in local]}
+        items: list[dict[str, Any]] = []
+        for course in self._local_purchased_courses(student_id):
+            item = _course_view_to_api(course)
+            if not item["title"]:
+                item["title"] = self._course_title(course.course_id) or ""
+            items.append(item)
+        return {"courses": items}
 
     # ----------------------------------------------------------- 可选视频
     def available_videos(
@@ -523,6 +507,51 @@ class PracticeService:
             logger.warning("grading unavailable", questionId=question.id)
             return manual_grade(question, "批改服务暂时不可用，本题自动批改未完成")
 
+    def _can_resume(self, session: PracticeSessionState) -> bool:
+        if session.status != "submitting":
+            return session.status == "in_progress"
+        # 与交卷锁租期一致。进程中断后，过期的提交仍可继续作答。
+        lease = timedelta(seconds=max(self._settings.submit_lock_timeout_seconds, 0))
+        return session.submit_started_at is None or session.submit_started_at < utcnow() - lease
+
+    def unfinished(self, *, student_id: str, session_type: str) -> dict[str, Any]:
+        student_id = _require_student_id(student_id)
+        if session_type not in _SESSION_TYPES:
+            raise BadRequestError("sessionType 只能是 practice 或 chapter_exam")
+        return {
+            "sessions": [
+                {
+                    "practiceId": session.practice_id,
+                    "courseTitle": session.course_title or "",
+                    "sessionType": session.session_type,
+                    "startedAt": to_api_time(session.started_at),
+                    "questionCount": session.question_count,
+                    "canResume": self._can_resume(session),
+                }
+                for session in self._repo.list_unfinished(student_id, session_type)
+            ]
+        }
+
+    def resume(self, *, practice_id: str, student_id: str) -> dict[str, Any]:
+        """复用出题响应的白名单，不走交卷回顾，不消耗新的出题次数。"""
+        student_id = _require_student_id(student_id)
+        session = self._repo.get_session(practice_id)
+        if session is None:
+            raise NotFoundError("练习不存在")
+        if session.student_id != student_id:
+            raise ForbiddenError("无权查看该练习")
+        if not self._can_resume(session):
+            raise BadRequestError("该练习已提交或正在提交，请刷新查看记录")
+        questions = self._repo.get_questions(practice_id)
+        if not questions:
+            raise NotFoundError("练习题目不存在")
+        return {
+            "practiceId": practice_id,
+            "sessionType": session.session_type,
+            "courseTitle": session.course_title or "",
+            "questions": [question_to_api(question) for question in questions],
+        }
+
     # ----------------------------------------------------------- 历史/详情
     def history(
         self,
@@ -613,12 +642,11 @@ class PracticeService:
         return self._question_gen
 
     # ------------------------------------------------------- 已购课程准入
-    def _purchase_authoritative(self) -> bool:
-        """当前课程端口能否作为「已购」授权来源。
+    def _external_catalog_trusted(self) -> bool:
+        """当前课程端口能否用于补课程标题/内容等元数据。
 
-        真实已购客户端（``PurchasedMbzCourseCatalog`` / ``MbzCourseClient``）是
-        授权来源；公共目录 ``PublicMbzCourseCatalog`` 不是。适配器若显式声明
-        ``purchase_authoritative`` 则以声明为准，否则按类名排除公共目录。
+        注意：已购授权只认本地 ``student_course``，本方法不参与准入判断。
+        真实已购客户端可补元数据；公共目录 ``PublicMbzCourseCatalog`` 仍排除。
         """
         port = self._course_port
         if port is None:
@@ -639,22 +667,11 @@ class PracticeService:
         return self._repo.list_purchased_courses(student_id)
 
     def _purchased_course_ids(self, student_id: str | None) -> set[str]:
-        """学员已购课程集合；外部已购接口异常时回退本地 student_course。"""
-        if self._purchase_authoritative():
-            try:
-                return {
-                    course.course_id
-                    for course in self._course_port.list_purchased_courses()
-                    if course.course_id
-                }
-            except ExternalServiceError:
-                local = self._local_purchased_course_ids(student_id)
-                if local:
-                    logger.warning(
-                        "purchased course api unavailable, fallback to local student_course"
-                    )
-                    return local
-                raise
+        """学员已购课程集合（只认登录学生的本地 student_course）。
+
+        外部已购目录是后端单账号数据，不能代表某个登录学生；没有本地记录
+        即视为未购（403）。生产由 ``scripts/sync_purchased_courses`` 按学生写入。
+        """
         if not student_id:
             raise BadRequestError("缺少 studentId")
         return self._local_purchased_course_ids(student_id)
@@ -707,7 +724,7 @@ class PracticeService:
     def _course_title(self, course_id: str) -> str | None:
         """课程标题：本地同步缓存优先，缺失时读真实已购目录。"""
         title = self._repo.get_course_title(course_id)
-        if title or not self._purchase_authoritative():
+        if title or not self._external_catalog_trusted():
             return title
         try:
             return next(
@@ -923,25 +940,8 @@ class PracticeService:
         return practice_id
 
 
-def _course_to_api(course: PurchasedCourse) -> dict[str, Any]:
-    """已购课程的单条结构（字段与前端课程选择器对齐）。
-
-    ``title`` 可能为空：外部 ``getUsersCourseList`` 只返回视频、不含课程标题，
-    由前端用课程接口补，或先展示课程下的视频。
-    """
-    return {
-        "courseId": course.course_id,
-        "title": course.title,
-        "cover": course.cover,
-        "description": course.description,
-        "videoCount": int(course.video_count or 0),
-        "durationSeconds": int(course.duration_seconds or 0),
-        "chapterCount": int(course.chapter_count or 0),
-    }
-
-
 def _course_view_to_api(course: CourseView) -> dict[str, Any]:
-    """本地 student_course 已购课程 → 与 ``_course_to_api`` 同形结构。"""
+    """本地 student_course 已购课程 → 前端课程选择器结构。"""
     return {
         "courseId": course.course_id,
         "title": course.title,

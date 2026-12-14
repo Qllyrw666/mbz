@@ -6,6 +6,12 @@
 - `GET  /conversations/{id}`        会话消息（分页）
 - `DELETE /conversations/{id}`      删除会话
 
+**身份**：四个端点都走 `shared.infrastructure.auth.dependencies` 的
+`get_identity` / `resolve_student_id`（与练习、学情同一份实现，不复制第二份）。
+匿名 → 401/40100；body/query 里的 `studentId` 只做一致性校验，与 token 不一致 →
+403/40300；一致或不传 → 以 token 身份取数。因此 `studentId` 从必填改为可选，
+旧调用照旧可用，但改 query 越权读别人的会话这条路被堵死。
+
 另外提供一个**非契约**的内部试用页面 `GET /ui`（不进 OpenAPI），
 给组内同学在浏览器里直接对话；前端接完后可以整个删掉，不影响契约。
 
@@ -15,13 +21,15 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, Query, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
 
 from shared.common.util.time_util import to_api_time
+from shared.infrastructure.auth.dependencies import get_identity, resolve_student_id
+from shared.infrastructure.auth.mbz_identity import MbzIdentity
 from shared.infrastructure.web import ApiResponse, PageQuery, ok, page_params
 
 from ..domain.models import MessageRecord, SourceRef
@@ -41,6 +49,19 @@ from .schemas import (
 
 router = APIRouter()
 
+# `studentId` 从必填放宽为可选：身份以 token 为准，旧调用传了只做一致性校验。
+# `pattern=r"\S"` 是为了继续挡掉纯空格（`min_length=1` 挡不住），仍是 400/40000——
+# 空白身份不能被静默当成"没传"，那会变成"默默用 token 身份"掩盖前端 bug。
+ClaimedStudentId = Annotated[
+    str | None,
+    Query(
+        min_length=1,
+        max_length=64,
+        pattern=r"\S",
+        description="学员 ID（兼容旧调用）：须与登录身份一致，不传则取 token 身份",
+    ),
+]
+
 _WEB_PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 
 # 平台前端（免构建的静态 SPA）。挂在 `/preview` 下，由后端**同源**托管。
@@ -50,15 +71,38 @@ _WEB_PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 # 同源托管后 `site.origin` 就是真实端口，换端口自动跟随，也不需要第二个进程。
 _FRONTEND_DIR = Path(__file__).resolve().parents[3] / "frontend"
 
-# `html=True` 让挂载根直接吐 index.html；前端全用相对路径（`./app.js`、`./styles.css`），
-# 所以挂在子路径下也能正常加载，不需要把后端根路径让给静态资源。
-# 目录不存在时不挂载：`/ui` 会给出人话说明，而不是让整个应用 import 就崩。
-if _FRONTEND_DIR.is_dir():
-    router.mount(
-        "/preview",
-        StaticFiles(directory=str(_FRONTEND_DIR), html=True),
-        name="teaching-preview",
-    )
+# **为什么不用 `router.mount(...)`**：Mount 在 `include_router(prefix=...)` 下依赖
+# FastAPI/Starlette 版本。实测 fastapi 0.115.0 + starlette 0.38.6（`requirements.txt`
+# 允许的最低版本）上，子 router 的 Mount 不会被加上前缀，而是**整块静默消失**——
+# `/preview/*` 和 `/api/v1/teaching/preview/*` 全部 404，启动与其它接口都正常，
+# 只有这一个路径不存在。0.162 上同一个 Mount 却正常，因为新版把 include 重写成了
+# `_IncludedRouter` 懒包含。测试一直绿是因为只在新版跑过。
+# 换成普通 APIRoute：`include_router` 给 APIRoute 加前缀是所有版本都支持的老行为。
+_PREVIEW_FILES = (
+    StaticFiles(directory=str(_FRONTEND_DIR), html=True) if _FRONTEND_DIR.is_dir() else None
+)
+
+
+@router.get("/preview", include_in_schema=False)
+def preview_root(request: Request) -> RedirectResponse:
+    """补一个 `/preview` → `/preview/` 的跳转，替代原来 Mount 自带的行为。"""
+    return RedirectResponse(request.url.path + "/", status_code=307)
+
+
+@router.get("/preview/{path:path}", include_in_schema=False)
+async def preview_asset(request: Request, path: str = "") -> Response:
+    """平台前端的静态文件，由后端同源托管（`/ui` 跳到这里）。
+
+    用 `StaticFiles.get_response` 而不是自己读文件：路径穿越防护、`ETag` /
+    `Last-Modified` / `Content-Type` 都由它处理，这里只负责把空路径补成 `index.html`。
+    """
+    if _PREVIEW_FILES is None:
+        # 与 `/ui` 同一句人话：部署时漏拷 frontend/，要说清缺哪个目录
+        raise HTTPException(
+            status_code=503,
+            detail=f"找不到前端目录 {_FRONTEND_DIR}，接口仍然可用，但试用页打不开。",
+        )
+    return await _PREVIEW_FILES.get_response(path or "index.html", request.scope)
 
 
 def _api_time(value: datetime) -> str:
@@ -143,9 +187,13 @@ def warmup_state() -> ApiResponse[Any]:
 
 
 @router.post("/ask", response_model=ApiResponse[AskData], summary="向助教提问")
-def ask(payload: AskRequest, service: ServiceDep) -> ApiResponse[AskData]:
+def ask(
+    payload: AskRequest,
+    service: ServiceDep,
+    identity: MbzIdentity = Depends(get_identity),
+) -> ApiResponse[AskData]:
     result = service.ask(
-        student_id=payload.studentId,
+        student_id=resolve_student_id(identity, payload.studentId),
         question=payload.question,
         conversation_id=payload.conversationId,
     )
@@ -165,11 +213,14 @@ def ask(payload: AskRequest, service: ServiceDep) -> ApiResponse[AskData]:
 )
 def list_conversations(
     service: ServiceDep,
-    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+    studentId: ClaimedStudentId = None,
     params: PageQuery = Depends(page_params),
+    identity: MbzIdentity = Depends(get_identity),
 ) -> ApiResponse[ConversationListData]:
     page = service.list_conversations(
-        student_id=studentId, page=params.page, page_size=params.pageSize
+        student_id=resolve_student_id(identity, studentId),
+        page=params.page,
+        page_size=params.pageSize,
     )
     return ok(
         ConversationListData(
@@ -197,12 +248,13 @@ def list_conversations(
 def get_conversation(
     conversationId: str,
     service: ServiceDep,
-    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+    studentId: ClaimedStudentId = None,
     params: PageQuery = Depends(page_params),
+    identity: MbzIdentity = Depends(get_identity),
 ) -> ApiResponse[MessageListData]:
     messages, total = service.get_conversation(
         conversation_id=conversationId,
-        student_id=studentId,
+        student_id=resolve_student_id(identity, studentId),
         page=params.page,
         page_size=params.pageSize,
     )
@@ -224,9 +276,11 @@ def get_conversation(
 def delete_conversation(
     conversationId: str,
     service: ServiceDep,
-    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+    studentId: ClaimedStudentId = None,
+    identity: MbzIdentity = Depends(get_identity),
 ) -> ApiResponse[DeleteData]:
     service.delete_conversation(
-        conversation_id=conversationId, student_id=studentId
+        conversation_id=conversationId,
+        student_id=resolve_student_id(identity, studentId),
     )
     return ok(DeleteData(conversationId=conversationId, deleted=True))

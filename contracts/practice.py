@@ -3,7 +3,7 @@
 出题 / 批改生产者实现这里的端口；练习编排者与生产者只依赖本文件。
 字段名与 API 契约保持一致（camelCase），避免前后端二次映射。
 
-**这是跨人契约**：组长维护，练习模块使用 `QuestionGenerationPort`，批改与学情模块实现 `GradingPort`。
+**这是跨人契约**：组长维护，志豪使用 `QuestionGenerationPort`，仕麒实现 `GradingPort`。
 改字段/签名必须组长同意并同步双方；详细语义见 `docs/port-contract.md`。
 
 边界（很重要）：

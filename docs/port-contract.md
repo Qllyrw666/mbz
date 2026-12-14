@@ -2,7 +2,7 @@
 
 > 所有者：组长。定义方：`contracts/practice.py`。
 > 使用方：`self_practice`（编排者）、`exam_paper_generation`（出题）、`exam_grading`（批改）。
-> 变更流程：提 issue → 组长确认 → 同步练习模块/批改与学情模块 → 改 `contracts/practice.py` + 本文件 + 契约测试。
+> 变更流程：提 issue → 组长确认 → 同步志豪/仕麒 → 改 `contracts/practice.py` + 本文件 + 契约测试。
 
 ## 1. 谁定义、谁实现
 
@@ -50,7 +50,7 @@ class GradingAdapter:
 | 字段 | 类型 | 规则 |
 |---|---|---|
 | `questionId` | str | 与 Question.id 一致 |
-| `isCorrect` | bool | 由批改领域判定（部分分/及格线由批改与学情模块定义） |
+| `isCorrect` | bool | 由批改领域判定（部分分/及格线由仕麒定义） |
 | `score` | float \| None | [0, maxScore]，批改失败可为 None |
 | `maxScore` | float | **必须等于 Question.points**（shared 分配器给出的 100 分制分值） |
 | `feedback` | str | 面向学生的反馈；不能为空串时给「正确/需改进」 |
@@ -76,7 +76,7 @@ class GradingAdapter:
 | 批改（exam_grading） | 按 `Question.points` 给分，`GradeResult.maxScore == points`；判定 `isCorrect` |
 | 汇总（self_practice） | `totalScore = Σscore`、`fullScore = ΣmaxScore = 100` |
 
-判分算法（客观题比对、代码逐空、LLM rubric）由批改与学情模块在 `exam_grading` 内实现并写测试；
+判分算法（客观题比对、代码逐空、LLM rubric）由仕麒在 `exam_grading` 内实现并写测试；
 练习侧不重算、不改分。
 
 ## 6. 出题失败 / 降级语义
