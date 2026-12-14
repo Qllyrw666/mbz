@@ -1,0 +1,232 @@
+"""智能助教路由（挂载前缀 `/api/v1/teaching`，由 `api/routes` 统一添加）。
+
+契约：`docs/api-contract.md` §2。四个端点：
+- `POST /ask`                       提问
+- `GET  /conversations`             会话列表（分页）
+- `GET  /conversations/{id}`        会话消息（分页）
+- `DELETE /conversations/{id}`      删除会话
+
+另外提供一个**非契约**的内部试用页面 `GET /ui`（不进 OpenAPI），
+给组内同学在浏览器里直接对话；前端接完后可以整个删掉，不影响契约。
+
+**对外字段名只出现在本层**：应用服务返回领域对象（snake_case），
+这里负责翻译成 `schemas` 里的响应模型。契约改字段时只需要动这一处。
+"""
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any, cast
+
+from fastapi import APIRouter, Depends, Query, Response
+from fastapi.responses import FileResponse, HTMLResponse
+from starlette.staticfiles import StaticFiles
+
+from shared.common.util.time_util import to_api_time
+from shared.infrastructure.web import ApiResponse, PageQuery, ok, page_params
+
+from ..domain.models import MessageRecord, SourceRef
+from ..infrastructure.warmup import start_warm_up
+from ..infrastructure.warmup import status as warmup_status
+from .dependencies import ServiceDep
+from .schemas import (
+    AskData,
+    AskRequest,
+    ConversationItem,
+    ConversationListData,
+    DeleteData,
+    MessageItem,
+    MessageListData,
+    SourceItem,
+)
+
+router = APIRouter()
+
+_WEB_PAGE = Path(__file__).resolve().parent / "web" / "index.html"
+
+# 平台前端（免构建的静态 SPA）。挂在 `/preview` 下，由后端**同源**托管。
+# 为什么不另起 `http.server 5173`：那要求用户多开一个进程，Mac/Linux 上按 Ctrl+C
+# 还会留下孤儿；更要命的是前端 `config.js` 把 API 地址钉死在 `:8000`，后端一换端口
+# （README 排障表恰好建议过换端口）页面就「能打开但一句话都问不出来」。
+# 同源托管后 `site.origin` 就是真实端口，换端口自动跟随，也不需要第二个进程。
+_FRONTEND_DIR = Path(__file__).resolve().parents[3] / "frontend"
+
+# `html=True` 让挂载根直接吐 index.html；前端全用相对路径（`./app.js`、`./styles.css`），
+# 所以挂在子路径下也能正常加载，不需要把后端根路径让给静态资源。
+# 目录不存在时不挂载：`/ui` 会给出人话说明，而不是让整个应用 import 就崩。
+if _FRONTEND_DIR.is_dir():
+    router.mount(
+        "/preview",
+        StaticFiles(directory=str(_FRONTEND_DIR), html=True),
+        name="teaching-preview",
+    )
+
+
+def _api_time(value: datetime) -> str:
+    """领域时间（naive UTC，表中 NOT NULL）→ `2026-12-10T12:00:00+08:00`。"""
+    return cast(str, to_api_time(value))
+
+
+def _source_item(ref: SourceRef) -> SourceItem:
+    """溯源条目：固定 4 字段，分数保留 4 位小数（与落库时一致）。"""
+    return SourceItem(
+        chapterId=ref.chapter_id,
+        chapterTitle=ref.chapter_title,
+        headingPath=ref.heading_path,
+        score=round(float(ref.score), 4),
+    )
+
+
+def _stored_sources(raw: list[dict[str, object]] | None) -> list[SourceItem] | None:
+    """库里存的 sources（契约形状 JSON）→ 响应模型。
+
+    早期 seed 脚本手工拼过缺 `chapterTitle` / `score` 的数据，缺字段时补空值，
+    不让整个会话详情 500；四个字段本身仍然固定出现。
+    """
+    if raw is None:
+        return None
+    return [
+        SourceItem(
+            chapterId=str(item.get("chapterId") or ""),
+            chapterTitle=str(item.get("chapterTitle") or ""),
+            headingPath=str(item.get("headingPath") or ""),
+            score=float(item.get("score") or 0.0),
+        )
+        for item in raw
+    ]
+
+
+def _message_item(record: MessageRecord) -> MessageItem:
+    return MessageItem(
+        messageId=record.message_id,
+        role=record.role,
+        message=record.message,
+        sources=_stored_sources(record.sources),
+        createTime=_api_time(record.create_time),
+    )
+
+
+@router.get("/ui", include_in_schema=False, summary="答疑小助手页面（内部试用）")
+def ui() -> Response:
+    """返回跳转页，并顺手把预热排到后台线程。
+
+    `index.html` 只有几十字节，作用是「触发预热 + 跳到 `/preview/`」。跳转用的是
+    相对路径，所以端口变了、换机器、换路由前缀都不用改它（原来这里写死了
+    `:5173`，后端一换端口就变成死链）。
+
+    预热挂在页面而不是第一问，是因为首次加载要 20~90 秒（见 `warmup.py`），
+    用户容易以为是卡死。页面本身不受影响：异常只会记日志，不会让页面打不开。
+    `start_warm_up` 立刻返回，所以这里不需要 BackgroundTasks——占着线程池
+    等 60 秒反而会挤掉同期的其它请求。
+    """
+    start_warm_up()
+    if not _FRONTEND_DIR.is_dir():
+        # 部署时漏拷前端：跳到 /preview 只会得到 404，等于又留了个「看不出原因」
+        # 的死胡同。直说缺哪个目录。
+        return HTMLResponse(
+            f"<meta charset='utf-8'><h1>前端目录缺失</h1>"
+            f"<p>找不到 <code>{_FRONTEND_DIR}</code>，接口仍然可用，"
+            f"但试用页打不开。</p>",
+            status_code=503,
+        )
+    return FileResponse(_WEB_PAGE)
+
+
+@router.get("/warmup", include_in_schema=False, summary="预热状态（试用页轮询用）")
+def warmup_state() -> ApiResponse[Any]:
+    """页面每秒钟问一次：模型还要加载多久、能不能开始提问。
+
+    **空闲时顺手触发一次**：`/ui` 的预热是响应之后才排上的，轮询可能先到，
+    这里兜一下，页面就不会因为时序问题永远停在"加载中"。
+    """
+    start_warm_up()
+    return ok(warmup_status())
+
+
+@router.post("/ask", response_model=ApiResponse[AskData], summary="向助教提问")
+def ask(payload: AskRequest, service: ServiceDep) -> ApiResponse[AskData]:
+    result = service.ask(
+        student_id=payload.studentId,
+        question=payload.question,
+        conversation_id=payload.conversationId,
+    )
+    return ok(
+        AskData(
+            conversationId=result.conversation_id,
+            answer=result.answer,
+            sources=[_source_item(ref) for ref in result.sources],
+        )
+    )
+
+
+@router.get(
+    "/conversations",
+    response_model=ApiResponse[ConversationListData],
+    summary="助教会话列表",
+)
+def list_conversations(
+    service: ServiceDep,
+    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+    params: PageQuery = Depends(page_params),
+) -> ApiResponse[ConversationListData]:
+    page = service.list_conversations(
+        student_id=studentId, page=params.page, page_size=params.pageSize
+    )
+    return ok(
+        ConversationListData(
+            items=[
+                ConversationItem(
+                    conversationId=item.conversation_id,
+                    lastMessage=item.last_message,
+                    messageCount=item.message_count,
+                    updatedAt=_api_time(item.updated_at),
+                )
+                for item in page.items
+            ],
+            total=page.total,
+            page=page.page,
+            pageSize=page.page_size,
+        )
+    )
+
+
+@router.get(
+    "/conversations/{conversationId}",
+    response_model=ApiResponse[MessageListData],
+    summary="单个会话的消息",
+)
+def get_conversation(
+    conversationId: str,
+    service: ServiceDep,
+    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+    params: PageQuery = Depends(page_params),
+) -> ApiResponse[MessageListData]:
+    messages, total = service.get_conversation(
+        conversation_id=conversationId,
+        student_id=studentId,
+        page=params.page,
+        page_size=params.pageSize,
+    )
+    return ok(
+        MessageListData(
+            items=[_message_item(record) for record in messages],
+            total=total,
+            page=params.page,
+            pageSize=params.pageSize,
+        )
+    )
+
+
+@router.delete(
+    "/conversations/{conversationId}",
+    response_model=ApiResponse[DeleteData],
+    summary="删除会话",
+)
+def delete_conversation(
+    conversationId: str,
+    service: ServiceDep,
+    studentId: str = Query(..., min_length=1, max_length=64, description="学员 ID"),
+) -> ApiResponse[DeleteData]:
+    service.delete_conversation(
+        conversation_id=conversationId, student_id=studentId
+    )
+    return ok(DeleteData(conversationId=conversationId, deleted=True))
