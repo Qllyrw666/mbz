@@ -1,5 +1,6 @@
+import { UserFacingError, userMessage } from "./api.js";
 import { logout, normalizeProfile, profile, setToken, studyTimes, token } from "./mbz-session.js";
-import { enableBackdropClose, escape, formatDate, formatPercent, icon, studyTime } from "./ui.js";
+import { enableBackdropClose, escape, formatDate, formatPercent, icon, loadingIndicator, studyTime } from "./ui.js";
 
 export function setupLogin(api, onSuccess, onCancel) {
   const dialog = document.querySelector("#center-login");
@@ -18,7 +19,7 @@ export function setupLogin(api, onSuccess, onCancel) {
     restoreTimer = undefined;
     form.hidden = restoring;
     heading.textContent = restoring ? "正在登录" : "登录个人中心";
-    subtitle.textContent = restoring ? "正在使用上次登录的账号…" : "使用码帮主学院账号登录";
+    subtitle.innerHTML = restoring ? loadingIndicator("inline") : "使用码帮主学院账号登录";
     if (!dialog.open) dialog.showModal();
     if (restoring) heading.focus({ preventScroll: true });
   }
@@ -52,18 +53,19 @@ export function setupLogin(api, onSuccess, onCancel) {
         : await api.login(mobile, form.elements.password.value);
       if (id !== attempt) return;
       const accessToken = existingToken || identity.token;
-      if (!identity.studentId || !accessToken) throw new Error("未获取到学员信息，请重新登录。");
+      if (!identity.studentId || !accessToken) throw new UserFacingError("未获取到学员信息，请重新登录。");
       const details = await profile(accessToken).catch(() => ({}));
       if (id !== attempt) return;
       const user = normalizeProfile({ nickname: identity.nickname, ...details }, mobile);
       if (existingToken ? token() !== existingToken : !setToken(accessToken)) {
-        throw new Error("登录状态未能保存，请允许浏览器使用 Cookie 后重试。");
+        throw new UserFacingError("登录状态未能保存，请允许浏览器使用 Cookie 后重试。");
       }
       account = { ...user, studentId: identity.studentId, accessToken };
     } catch (failure) {
       if (id !== attempt) return;
       if (existingToken && failure.unauthorized && token() === existingToken) logout();
-      error.textContent = existingToken && failure.unauthorized ? "登录已过期，请重新登录。" : failure.message;
+      error.textContent = existingToken && failure.unauthorized ? "登录已过期，请重新登录。"
+        : userMessage(failure, "登录暂时不可用，请稍后重试。");
       error.hidden = false;
       busy("");
       form.elements.password.value = "";
@@ -134,7 +136,7 @@ export function setupProfile(frame, user, api, onLogout) {
     async function load() {
       if (node.getAttribute("aria-busy") === "true") return;
       node.setAttribute("aria-busy", "true");
-      node.textContent = `正在加载${label}…`;
+      node.innerHTML = loadingIndicator("inline");
       try {
         node.innerHTML = await content();
       } catch {

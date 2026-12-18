@@ -5,6 +5,12 @@ import unicodedata
 
 from contexts.sales_assistant.domain.models import Contact
 
+CONTACT_EXAMPLE_PHONE = "17700000000"
+_SALUTATION = re.compile(
+    r"^(?:我姓|姓氏\s*:?\s*)?([\u4e00-\u9fff]{1,2}(?:先生|女士)|[\u4e00-\u9fff])"
+    r"(?:\s*[,、]\s*|\s+)(?=手机|电话|微信|wechat|weixin|wx|\+?\d)",
+    re.I,
+)
 _PHONE = re.compile(r"(?<![\d\w])(?:\+?86[ -]?)?(1[3-9]\d[ -]?\d{4}[ -]?\d{4})(?!\d)", re.ASCII)
 _WECHAT = re.compile(
     r"(?:微信(?:号)?|wechat|weixin|wx)\s*(?:是|为|[:：])?\s*([A-Za-z][\w-]{5,19})(?![\w-])",
@@ -36,6 +42,26 @@ def name_key(value: str) -> str:
     return "".join(clean_text(value).casefold().split())
 
 
+def course_intro(description: str | None, limit: int) -> str:
+    """仅摘取已核实的简介。长文优先保留完整开头，余量足够时补上结尾的总结。"""
+    text = " ".join((description or "").split())
+    if confirms_registration(text):
+        return ""
+    if contact_from(text):
+        text = redact_contacts(text)
+    if len(text) <= limit:
+        return text
+    ends = [m.end() for m in re.finditer(r"[。！？!?]|\.(?=\s|$)", text)]
+    head = max((end for end in ends if end <= limit), default=0)
+    if not head:
+        return text[: limit - 1].rstrip() + "…"
+    # 中间的长段落不截在半句话上。
+    for end in ends:
+        if head < end < len(text) and head + 1 + len(text) - end <= limit:
+            return text[:head] + "\n" + text[end:].lstrip()
+    return text[:head]
+
+
 def contact_from(value: str) -> Contact | None:
     text = clean_text(value)
     phone = _PHONE.search(text)
@@ -55,13 +81,22 @@ def registration_contact(value: str) -> Contact | None:
         return None
     phones = {re.sub(r"\D", "", match[1]) for match in _PHONE.finditer(text)}
     wechats = {match[1].lower() for match in _WECHAT.finditer(text)}
-    if not (phones or wechats) or len(phones) > 1 or len(wechats) > 1:
+    if CONTACT_EXAMPLE_PHONE in phones or len(phones) > 1 or len(wechats) > 1:
         return None
-    return Contact(phone=next(iter(phones), None), wechat=next(iter(wechats), None))
+    if not (phones or wechats):
+        return None
+    salutation = _SALUTATION.match(text)
+    return Contact(
+        name=salutation[1] if salutation else None,
+        phone=next(iter(phones), None),
+        wechat=next(iter(wechats), None),
+    )
 
 
 def redact_contacts(value: str) -> str:
     text = clean_text(value)
+    if _PHONE.search(text) or _WECHAT.search(text):
+        text = _SALUTATION.sub("[称呼已隐藏],", text)
     text = _WECHAT.sub("微信[已隐藏]", text)
     return _PHONE.sub("[手机号已隐藏]", text)
 

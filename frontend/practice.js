@@ -1,8 +1,9 @@
+import { PracticeQuotaError, userMessage } from "./api.js";
 import { purchasedCourseCover } from "./course-cover.js";
 import { practiceDrafts } from "./practice-draft.js";
 import { durationText, practiceChapters, practiceSelection } from "./practice-selection.js";
 import { isPending, questionTypes, summarizeResult } from "./result-summary.js";
-import { empty, escape, formatDate, formatScore, icon, notice, retry, workspace } from "./ui.js";
+import { empty, enableBackdropClose, escape, formatDate, formatScore, icon, loadingIndicator, notice, retry, workspace } from "./ui.js";
 
 const draftTime = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
@@ -64,10 +65,8 @@ function questionNav(items, active, answers) {
   </nav>`;
 }
 
-function resultMarkup(result, questions, active) {
-  const items = result.items ?? (result.results ?? []).map((item) => ({
-    ...questions.find(({ id }) => id === item.questionId), ...item,
-  }));
+function resultMarkup(result, active) {
+  const items = result.items ?? result.results ?? [];
   const summary = summarizeResult({ ...result, items });
   return `<section class="panel result-summary" aria-label="得分概览">
     <div><span class="subtle">得分</span><p class="score">${escape(summary.scoreText)}</p></div>
@@ -102,7 +101,8 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   const description = byChapter ? "选择章节，查看视频介绍并练习整章内容。" : "先选一门课程，再挑选想巩固的视频。";
   let courseList = [];
   let root;
-  let tab = "practice";
+  // 作答、交卷结果和历史回顾各自持有当前试卷，离开时不覆盖两个固定入口。
+  let view = { kind: "practice" };
   const category = byChapter ? "章节" : "课程";
   let course;
   let courseSearch = "";
@@ -116,14 +116,8 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   let historyStatus = "loading";
   let historyError = "";
   let historyRequest = 0;
-  let review;
   let reviewRequest = 0;
-  let reviewError = "";
-  let attempt;
-  let answers = new Map();
-  let activeQuestion = 0;
-  let reviewQuestion = 0;
-  let graded;
+  let reviewNotice = "";
   let busy = "";
   let taskError = "";
   let unfinished = [];
@@ -136,7 +130,8 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   }
 
   function saveProgress() {
-    if (!attempt || graded) return;
+    if (view.kind !== "answer") return;
+    const { attempt, answers, activeQuestion } = view;
     const previous = saved;
     saved = drafts.save(attempt.practiceId, answers, activeQuestion);
     const status = root?.querySelector(".draft-status");
@@ -149,7 +144,7 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   function renderUnfinished() {
     if (!root?.isConnected) return;
     const list = root.querySelector(".unfinished");
-    list.hidden = Boolean(tab === "history" ? review : attempt) || (!unfinished.length && !unfinishedError);
+    list.hidden = (view.kind !== "practice" && view.kind !== "history") || (!unfinished.length && !unfinishedError);
     if (list.hidden) {
       list.replaceChildren();
       return;
@@ -185,8 +180,17 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     renderUnfinished();
   }
 
+  function startAnswering(attempt, answers = new Map(), activeQuestion = 0) {
+    historyRequest++;
+    view = { kind: "answer", attempt, answers, activeQuestion, returnTo: view.kind };
+    taskError = "";
+    saveProgress();
+  }
+
   async function resume(id) {
     if (busy) return;
+    reviewRequest++;
+    reviewNotice = "";
     busy = "resuming";
     unfinishedError = "";
     render();
@@ -197,15 +201,13 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
       }
       const draft = drafts.read(id);
       const currentIds = new Set(paper.questions.map(question => question.id));
-      answers = new Map([...draft.answers].filter(([key]) => currentIds.has(key)));
-      activeQuestion = Math.min(draft.activeQuestion, paper.questions.length - 1);
-      tab = "practice";
-      graded = undefined;
-      taskError = "";
-      attempt = { ...paper, courseTitle: paper.courseTitle || "学习课程" };
-      saveProgress();
+      startAnswering(
+        { ...paper, courseTitle: paper.courseTitle || "学习课程" },
+        new Map([...draft.answers].filter(([key]) => currentIds.has(key))),
+        Math.min(draft.activeQuestion, paper.questions.length - 1),
+      );
     } catch (failure) {
-      unfinishedError = failure.message;
+      unfinishedError = userMessage(failure, "未能恢复原试卷，请重试。");
     } finally {
       busy = "";
       render();
@@ -214,7 +216,7 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   }
 
   function directory() {
-    if (loadStatus === "loading") return notice("正在加载已购课程…");
+    if (loadStatus === "loading") return loadingIndicator();
     if (loadStatus === "error") return notice(loadError, "error") + retry("reload-options");
     if (!courseList.length) return '<p class="empty-state">还没有购买课程，<a href="#courses">去选课</a></p>';
     const label = byChapter ? "选择练习章节" : "选择学习课程";
@@ -335,7 +337,7 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     const searchable = hasVideos && videos.length > 8;
     let choices;
     if (loadStatus === "loading") {
-      choices = notice(byChapter && course.chapterCount > 1 ? "正在加载章节…" : "正在加载视频…");
+      choices = loadingIndicator();
     } else if (loadStatus === "error") {
       choices = notice(loadError, "error") + retry("reload-options");
     } else if (byChapter) {
@@ -387,18 +389,26 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     </form>`;
   }
 
+  function resultPage() {
+    return `<div class="paper-heading">
+      <h2>${escape(view.result.courseTitle)} · ${title}</h2>
+    </div>
+    <h2 class="result-heading sr-only" tabindex="-1">批改结果</h2>
+    ${resultMarkup(view.result, view.activeQuestion)}
+    <div class="button-row result-actions">
+      <button type="button" class="button primary" data-action="reset">再做一套</button>
+      <button type="button" class="button secondary" data-action="history">查看作答历史</button>
+      <button type="button" class="button secondary" data-action="back">返回</button>
+    </div>`;
+  }
+
   function paper() {
+    const { attempt, answers, activeQuestion } = view;
     return `<div class="paper-heading">
       <h2 tabindex="-1">${escape(attempt.courseTitle)} · ${title}</h2>
-      ${graded ? "" : '<button type="button" class="button secondary" data-action="pause" ' + (busy ? "disabled" : "") + '>保存并退出</button>'}
+      <button type="button" class="button secondary" data-action="pause" ${busy ? "disabled" : ""}>保存并退出</button>
     </div>
-    ${graded ? `<h2 class="result-heading sr-only" tabindex="-1">批改结果</h2>${resultMarkup(graded, attempt.questions, activeQuestion)}
-      <div class="button-row result-actions">
-        <button type="button" class="button primary" data-action="reset">再做一套</button>
-        <button type="button" class="button secondary" data-action="history">查看作答历史</button>
-        <a href="#center/analytics" class="button secondary">查看学情</a>
-      </div>` : `
-      ${attempt.warnings?.length ? notice(attempt.warnings.join(" ")) : ""}
+      ${attempt.warnings?.length ? notice("部分视频的课件不完整，已用其余视频生成题目。") : ""}
       <form class="answer-form">
         <div class="question-deck">
           ${questionNav(attempt.questions, activeQuestion, answers)}
@@ -416,11 +426,11 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
           <button class="button primary" type="submit" ${busy ? "disabled" : ""}>${busy === "grading" ? "正在批改…" : "提交作答"}</button>
         </div>
       </form>
-    `}`;
+    `;
   }
 
   function historyMarkup() {
-    if (historyStatus === "loading") return notice("正在加载作答记录…");
+    if (historyStatus === "loading") return loadingIndicator();
     if (historyStatus === "error") return notice(historyError, "error") + retry("reload-history");
     return `<section class="panel history-panel" aria-labelledby="history-heading">
       <div class="panel-header">
@@ -439,7 +449,9 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   function render() {
     if (!root?.isConnected) return;
     // 出题/交卷后占用整页，避免侧栏等无关信息干扰作答。
-    document.body.classList.toggle("exam-focused", tab === "practice" && Boolean(attempt));
+    const focused = view.kind === "answer" || view.kind === "result";
+    const tab = view.kind === "review" ? "history" : view.kind;
+    document.body.classList.toggle("exam-focused", focused);
     renderUnfinished();
     root.querySelectorAll(".workspace-tabs button").forEach((button) => {
       button.setAttribute("aria-pressed", String(button.dataset.action === tab));
@@ -447,27 +459,32 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     });
     rowObserver.disconnect();
     const content = root.querySelector(".practice-content");
-    root.querySelector('[data-action="practice"]').textContent = !attempt ? "开始练习" : graded ? "批改结果" : "继续作答";
-    content.classList.toggle("with-paper", tab === "history" ? Boolean(review) : Boolean(attempt));
-    if (tab !== "history") {
+    content.classList.toggle("with-paper", focused || view.kind === "review");
+    if (busy === "resuming") {
+      content.innerHTML = loadingIndicator();
+    } else if (view.kind === "answer") {
+      content.innerHTML = paper();
+      showAnsweredCount();
+    } else if (view.kind === "result") {
+      content.innerHTML = resultPage();
+    } else if (view.kind === "practice") {
       const keepFocus = content.querySelector('[data-action="back-to-courses"]:focus');
-      content.innerHTML = attempt ? paper() : chooser();
-      if (attempt && !graded) showAnsweredCount();
+      content.innerHTML = chooser();
       if (content.querySelector(".practice-directory")) {
         filterCourses(courseSearch);
         content.querySelector(".choice-list").scrollTop = directoryScroll;
-      } else if (!attempt && course) {
+      } else if (course) {
         refreshSelection();
         watchVideoRows();
         if (keepFocus) content.querySelector('[data-action="back-to-courses"]').focus({ preventScroll: true });
       }
-    } else if (review) {
+    } else if (view.kind === "review") {
       content.innerHTML = `<div class="paper-heading">
-        <h2>${escape(review.courseTitle || "作答回顾")}</h2>
+        <h2>${escape(view.result.courseTitle || "作答回顾")}</h2>
         <button type="button" class="button secondary" data-action="history">返回作答历史</button>
-      </div>${resultMarkup(review, [], reviewQuestion)}`;
+      </div>${resultMarkup(view.result, view.activeQuestion)}`;
     } else {
-      content.innerHTML = (reviewError || "") + historyMarkup();
+      content.innerHTML = reviewNotice + historyMarkup();
     }
     const current = content.querySelector('[aria-current="step"]');
     if (current) centerNumber(current);
@@ -480,14 +497,10 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   }
 
   function goToQuestion(index) {
-    const historyView = tab === "history";
-    const questions = root.querySelectorAll(historyView || graded ? ".review-item" : ".question");
+    const questions = root.querySelectorAll(view.kind === "answer" ? ".question" : ".review-item");
     if (!questions[index]) return;
-    if (historyView) reviewQuestion = index;
-    else {
-      activeQuestion = index;
-      saveProgress();
-    }
+    view.activeQuestion = index;
+    saveProgress();
     // Keep the existing form controls and draft answers when switching questions.
     const nav = root.querySelector(".question-nav");
     const number = nav.querySelector(`.question-numbers [data-index="${index}"]`);
@@ -505,6 +518,7 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   }
 
   function showAnsweredCount() {
+    const { attempt, answers } = view;
     const node = root?.querySelector("#answered-count");
     if (node) node.textContent = `已答 ${[...answers.values()].filter(answered).length} / ${attempt.questions.length} 题`;
   }
@@ -542,14 +556,30 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     } catch (failure) {
       if (request !== loadRequest) return;
       loadStatus = "error";
-      loadError = failure.message;
+      loadError = userMessage(failure, "暂时无法加载课程，请稍后重试。");
     }
     render();
   }
 
+  function showQuota({ used, limit }) {
+    const dialog = root.querySelector(".quota-dialog");
+    const usage = used && limit ? `<span>已用 <strong>${escape(used)} / ${escape(limit)}</strong> 次</span>` : "";
+    dialog.innerHTML = `
+      <button class="quota-close" type="button" data-action="dismiss-quota" aria-label="关闭提示">${icon("close")}</button>
+      <svg class="quota-calendar" viewBox="0 0 240 128" aria-hidden="true"><use href="./assets/practice-calendar.svg#calendar"/></svg>
+      <h2 id="quota-title" tabindex="-1" autofocus>今日${title}次数已用完</h2>
+      <p id="quota-detail">${usage}<span>明天 <strong>00:00</strong> 恢复</span></p>
+      <div class="quota-actions">
+        <button type="button" class="button secondary" data-action="dismiss-quota">我知道了</button>
+        <button type="button" class="button quota-history" data-action="quota-history">${icon("history")}查看作答历史</button>
+      </div>`;
+    dialog.showModal();
+  }
+
   async function generate() {
     const { selected, valid } = selectionStatus();
-    if (busy || !valid) return;
+    if (busy || view.kind !== "practice" || !valid) return;
+    let quota;
     busy = "generating";
     taskError = "";
     render();
@@ -558,22 +588,25 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
       const result = byChapter
         ? await api.generateExam(courseId, courseTitle, course.chapterId, selected)
         : await api.generatePractice(courseId, selected);
-      if (!result.questions?.length) throw new Error("后端未生成可用题目，请检查课件后重试。");
-      activeQuestion = 0;
-      attempt = { ...result, courseTitle };
-      answers = new Map();
-      saveProgress();
+      if (!Array.isArray(result.questions) || !result.questions.length) {
+        taskError = "暂时无法生成题目，请稍后重试。";
+        return;
+      }
+      startAnswering({ ...result, courseTitle });
     } catch (failure) {
-      taskError = failure.message;
+      if (failure instanceof PracticeQuotaError) quota = failure;
+      else taskError = userMessage(failure, "暂时无法生成题目，请稍后重试。");
     } finally {
       busy = "";
       render();
-      root?.querySelector(attempt ? ".paper-heading h2" : ".practice-actions button")?.focus();
+      root?.querySelector(view.kind === "answer" ? ".paper-heading h2" : ".practice-actions button")?.focus();
+      if (quota && root?.isConnected) showQuota(quota);
     }
   }
 
   async function submitAnswers() {
-    if (busy || !attempt) return;
+    if (busy || view.kind !== "answer") return;
+    const { attempt, answers } = view;
     const submitted = [...answers].filter(([, answer]) => answered(answer)).map(([questionId, answer]) => ({ questionId, answer }));
     if (!submitted.length) {
       taskError = "请至少完成一道题再提交。";
@@ -585,18 +618,24 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     taskError = "";
     render();
     try {
-      const result = await api.grade(attempt.practiceId, submitted);
-      activeQuestion = 0;
-      graded = { ...result, results: result.results.map((item) => ({ ...item, answer: answers.get(item.questionId) })) };
+      const { results, ...summary } = await api.grade(attempt.practiceId, submitted);
+      const questions = new Map(attempt.questions.map(question => [question.id, question]));
+      const items = results.map(item => ({
+        ...questions.get(item.questionId), ...item, answer: answers.get(item.questionId),
+      }));
+      view = {
+        kind: "result", result: { ...summary, courseTitle: attempt.courseTitle, items },
+        activeQuestion: 0, returnTo: view.returnTo,
+      };
       drafts.remove(attempt.practiceId);
       unfinishedRequest++;
       unfinished = unfinished.filter(item => item.practiceId !== attempt.practiceId);
     } catch (failure) {
-      taskError = failure.message;
+      taskError = userMessage(failure, "暂时无法提交答案，请稍后重试。");
     } finally {
       busy = "";
       render();
-      root?.querySelector(graded ? ".result-heading" : ".practice-actions button")?.focus();
+      root?.querySelector(view.kind === "result" ? ".result-heading" : ".practice-actions button")?.focus();
     }
   }
 
@@ -612,38 +651,46 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
     } catch (failure) {
       if (request !== historyRequest) return;
       historyStatus = "error";
-      historyError = failure.message;
+      historyError = userMessage(failure, "暂时无法加载作答历史，请稍后重试。");
     }
     render();
   }
 
-  function showHistory() {
+  function returnToPractice() {
+    historyRequest++;
     reviewRequest++;
-    tab = "history";
-    review = undefined;
-    reviewError = "";
+    view = { kind: "practice" };
+    taskError = "";
+  }
+
+  function showHistory() {
+    if (busy) return;
+    reviewRequest++;
+    view = { kind: "history" };
+    reviewNotice = "";
     void loadUnfinished();
     void loadHistory();
   }
 
   async function loadReview(id) {
+    if (busy || view.kind !== "history") return;
     const request = ++reviewRequest;
-    reviewError = notice("正在加载回顾…");
+    reviewNotice = loadingIndicator("inline");
     render();
     try {
       const response = await api.review(id);
       if (request !== reviewRequest) return;
-      reviewQuestion = 0;
-      review = response;
-      reviewError = "";
+      view = { kind: "review", result: response, activeQuestion: 0 };
+      reviewNotice = "";
     } catch (failure) {
       if (request !== reviewRequest) return;
-      reviewError = notice(failure.message, "error");
+      reviewNotice = notice(userMessage(failure, "暂时无法读取批改详情，请稍后重试。"));
     }
     render();
   }
 
   function updateAnswer(input) {
+    const { attempt, answers } = view;
     const question = attempt.questions[Number(input.dataset.question)];
     if (question.type === "indefinite") {
       const choices = root.querySelectorAll(`input[name="${input.name}"]:checked`);
@@ -676,14 +723,18 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
   }
 
   return function mount(container) {
+    // 重新进入练习模块时只保留未交卷的作答，已提交的试卷从作答历史回顾。
+    if (view.kind !== "answer") returnToPractice();
     container.innerHTML = workspace(title, description, `
       <div class="workspace-tabs" aria-label="练习视图">
         <button type="button" data-action="practice">开始练习</button>
         <button type="button" data-action="history">作答历史</button>
       </div>
       <section class="unfinished" aria-label="未提交的练习" hidden></section>
-      <div class="practice-content"></div>`);
+      <div class="practice-content"></div>
+      <dialog class="quota-dialog" aria-labelledby="quota-title" aria-describedby="quota-detail" closedby="any"></dialog>`);
     root = container.firstElementChild;
+    enableBackdropClose(root.querySelector(".quota-dialog"));
     root.addEventListener("input", ({ target }) => {
       if (target.hasAttribute("data-question")) updateAnswer(target);
       if (target.name === "courseSearch") filterCourses(target.value);
@@ -730,10 +781,11 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
           button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
           break;
         case "jump": goToQuestion(Number(button.dataset.index)); break;
-        case "practice":
-          tab = "practice";
-          reviewRequest++;
-          render();
+        case "dismiss-quota": root.querySelector(".quota-dialog").close(); break;
+        case "quota-history":
+          root.querySelector(".quota-dialog").close();
+          showHistory();
+          root.querySelector('.workspace-tabs [data-action="history"]').focus();
           break;
         case "history": showHistory(); break;
         case "reload-options": void loadOptions(); break;
@@ -741,23 +793,29 @@ export function createPracticeView(api, sessionType, owner, baseUrl) {
         case "review": void loadReview(button.dataset.id); break;
         case "resume": void resume(button.dataset.id); break;
         case "reload-unfinished": void loadUnfinished(); break;
+        case "practice":
         case "pause":
+        case "back":
         case "reset":
           if (busy) break;
+          if (button.dataset.action === "back" && view.returnTo === "history") {
+            showHistory();
+            break;
+          }
           saveProgress();
-          attempt = undefined;
-          graded = undefined;
-          answers.clear();
-          taskError = "";
+          returnToPractice();
           render();
           void loadUnfinished();
-          root.querySelector('[data-action="back-to-courses"], [data-action="choose-course"]')?.focus();
+          if (button.dataset.action !== "practice") {
+            root.querySelector('[data-action="back-to-courses"], [data-action="choose-course"]')?.focus();
+          }
           break;
       }
     });
     render();
-    if (!attempt || tab === "history") void loadUnfinished();
-    if (tab === "history" && !review) void loadHistory();
-    else if (!loadRequest || loadStatus === "error") void loadOptions();
+    if (view.kind === "practice") {
+      void loadUnfinished();
+      if (!loadRequest || loadStatus === "error") void loadOptions();
+    }
   };
 }

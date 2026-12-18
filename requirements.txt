@@ -22,3 +22,12 @@ transformers>=4.40,<6.0
 
 # --- 可观测 ---
 structlog>=24.4,<27.0
+
+# --- 测试与质量 ---
+pytest>=8.3,<10.0
+pytest-cov>=5.0,<8.0
+import-linter>=2.0,<3.0
+ruff>=0.6,<1.0
+
+# torch 由 sentence-transformers 依赖；CPU 版建议单独安装以减小体积：
+# pip install torch --index-url https://download.pytorch.org/whl/cpu

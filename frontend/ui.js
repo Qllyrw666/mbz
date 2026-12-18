@@ -11,6 +11,7 @@ const iconPaths = {
   send: '<path d="m2 10 20-8-8 20-3-9zm9 3L22 2"/>',
   user: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="9" r="3.3"/><path d="M5.5 19.5a6.8 5.4 0 0 1 13 0"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>',
   expand: '<path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>',
   shrink: '<path d="M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6"/>',
   arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
@@ -20,6 +21,22 @@ const iconPaths = {
 };
 
 export const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
+
+export const xiaocongAvatar = '<svg class="xc-avatar" width="40" height="30" viewBox="0 -6 192 144" aria-hidden="true"><use href="#xc-helmet"/></svg>';
+
+export function loadingIndicator(mode = "center") {
+  const thinking = mode === "thinking";
+  const label = thinking ? "小聪正在思考" : "正在努力加载中";
+  const letters = Array.from(label + "······", (letter, index) => {
+    const dot = index >= label.length;
+    const delay = dot ? label.length * 118 + (index - label.length) * 83 : index * 118;
+    return `<span${dot ? ' class="xc-dot"' : ""} style="--delay:${delay}ms">${letter}</span>`;
+  });
+  return `<span class="xc-loader${mode === "center" ? "" : " xc-inline"}${thinking ? " xc-pending" : ""}" role="status" aria-label="${label}">
+    <span class="xc-portrait" aria-hidden="true">${xiaocongAvatar}</span>
+    <span class="xc-words" aria-hidden="true">${letters.join("")}</span>
+  </span>`;
+}
 
 export function enableBackdropClose(dialog) {
   // Older Safari versions lack dialog light dismissal. Ignore drags starting inside.
